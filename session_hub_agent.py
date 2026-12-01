@@ -662,87 +662,142 @@ def git_worktree_status():
     return None
 
 
-def workspace_git(sync):
+def git_current_branch():
+    try:
+        return git("symbolic-ref", "--quiet", "HEAD")
+    except subprocess.CalledProcessError as error:
+        if error.returncode == 1:
+            return None
+        raise
+
+
+def git_branches():
+    refs = git("for-each-ref", "--format=%(refname)%09%(symref)%09%(upstream)",
+               "refs/heads/", "refs/remotes/")
+    entries = [line.split("\t") for line in refs.split("\n") if line]
+    tracked = {upstream for ref, _, upstream in entries if ref.startswith("refs/heads/")}
+    return [ref for ref, symref, _ in entries if not symref and ref not in tracked]
+
+
+def git_switch_branch(target, branch, branches):
+    if target not in branches:
+        return {"state": "error", "detail": "This branch is no longer available in the workspace."}
+    status = git_worktree_status()
+    if status and status["state"] == "error":
+        return status
+    if status:
+        return {"state": "error", "detail": "Commit or stash your workspace changes before switching branches."}
+    if git_current_branch() != branch:
+        return {"state": "busy", "detail": "The workspace branch changed. Check the current branch and try again."}
+    args = ["--track", "--", target] if target.startswith("refs/remotes/") else [
+        "--", target.removeprefix("refs/heads/"),
+    ]
+    try:
+        git("switch", "--no-guess", "--no-overwrite-ignore", "--no-recurse-submodules", *args, timeout=25)
+    except subprocess.CalledProcessError:
+        return {"state": "error", "detail": "Git could not switch branches. Check for an existing local branch, another worktree, or files that would be overwritten."}
+    return {"state": "busy", "detail": "Checking Git status on the new branch…", "switched": True}
+
+
+def workspace_git(sync, target=None, expected_branch=None):
     if not GIT_SYNC.acquire(blocking=False):
-        return {"state": "busy", "detail": "Another Git check or sync is running. Try again in a moment."}
+        return {"state": "busy", "detail": "Another Git check, sync, or branch switch is running. Try again in a moment."}
     try:
         if not (CODE_ROOT / ".git").exists():
             return {"state": "error", "detail": "The project’s Git checkout is missing from this workspace."}
-        status = git_worktree_status()
-        if status and (not sync or status["state"] == "error"):
-            return status
-        try:
-            branch = git("symbolic-ref", "--quiet", "HEAD")
-        except subprocess.CalledProcessError:
-            return {"state": "error", "detail": "The workspace is on a Git commit instead of a branch. Switch to a branch to sync."}
-        tracking = git("for-each-ref", "--format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)",
-                       branch).split("\t")
-        if len(tracking) != 3 or not tracking[0].startswith("refs/remotes/") or not tracking[1] or not tracking[2].startswith("refs/heads/"):
-            return {"state": "error", "detail": "This branch has no remote branch set up for syncing. Set an upstream branch in the workspace."}
-        upstream, remote, remote_branch = tracking
-        head = git("rev-parse", "HEAD")
-        if status:
-            try:
-                git("add", "--all", timeout=10)
-                if git("symbolic-ref", "--quiet", "HEAD") != branch or git("rev-parse", "HEAD") != head:
-                    return {"state": "busy", "detail": "The workspace branch changed while staging. Check the staged files and try again."}
-                git("commit", "-m", "Sync workspace changes", timeout=15)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                return {"state": "error", "detail": "Git could not commit the workspace changes. Check git status, your Git identity, and any commit hooks."}
-            head = git("rev-parse", "HEAD")
-        try:
-            git("fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
-                "--", remote, f"+{remote_branch}:{upstream}", timeout=20)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-            return {"state": "error", "detail": "Could not fetch the remote branch. Check Git credentials, network access, and the branch in the workspace."}
-        status = git_worktree_status()
-        if status:
-            return status
-        tip = git("rev-parse", upstream)
-        ahead, behind = map(int, git("rev-list", "--left-right", "--count", f"{head}...{tip}").split())
-        if git("symbolic-ref", "--quiet", "HEAD") != branch or git("rev-parse", "HEAD") != head:
-            return {"state": "busy", "detail": "The workspace branch changed during the check. Try again."}
-        if not sync:
-            if ahead and behind:
-                return {"state": "dirty", "detail": "Both branches have new commits. Sync Git will rebase your local commits onto the remote branch, then push."}
-            if behind:
-                return {"state": "dirty", "detail": "The remote branch has new commits. Sync Git pulls them into this workspace."}
-            if ahead:
-                return {"state": "dirty", "detail": "You have local commits to push. Sync Git sends them to the remote branch."}
-            return {"state": "clean", "detail": "Your branch is up to date. Sync Git checks for new commits to pull or push.", "synced": False}
-        if ahead and behind:
-            try:
-                git("merge-base", head, tip)
-                git("-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--no-autosquash",
-                    "--rebase-merges", tip, timeout=25)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                status = git_worktree_status()
-                return status or {"state": "error", "detail": "Git could not rebase your local commits onto the remote branch. Check the branch in the workspace before syncing again."}
-            head = git("rev-parse", "HEAD")
-        elif behind:
-            try:
-                git("-c", "submodule.recurse=false", "merge", "--ff-only", "--no-autostash", tip, timeout=25)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                return {"state": "error", "detail": "Git could not pull the remote commits. Check the branch and files in the workspace."}
-        status = git_worktree_status()
-        if status:
-            return status
-        if ahead and head != tip:
-            if git("symbolic-ref", "--quiet", "HEAD") != branch or git("rev-parse", "HEAD") != head:
-                return {"state": "busy", "detail": "The workspace branch changed before the push. Try again."}
-            try:
-                git("-c", "push.followTags=false", "push", "--recurse-submodules=no",
-                    "--", remote, f"{head}:{remote_branch}", timeout=25)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                return {"state": "error", "detail": "Git could not push your commits. Check remote access and branch permissions, then try again."}
-            status = git_worktree_status()
-            if status:
-                return status
-        return {"state": "clean", "detail": "Git is up to date.", "synced": True}
+        branch = git_current_branch()
+        branches = git_branches()
+        if expected_branch is not None and (branch or "") != expected_branch:
+            status = {"state": "busy", "detail": "The workspace branch changed. Check the current branch and try again."}
+        elif target is not None:
+            status = git_switch_branch(target, branch, branches)
+            branches = git_branches()
+        else:
+            status = git_sync_status(sync, branch)
+        current = git_current_branch()
+        if current != branch and target is None and status["state"] != "error":
+            status = {"state": "busy", "detail": "The workspace branch changed. Check the current branch and try again."}
+        return {**status, "branch": current, "branches": branches}
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-        return {"state": "error", "detail": "Could not check Git in this workspace. Open the workspace to check the repository."}
+        return {"state": "error", "detail": "Could not complete the Git operation. Open the workspace to check the repository."}
     finally:
         GIT_SYNC.release()
+
+
+def git_sync_status(sync, branch):
+    status = git_worktree_status()
+    if status and status["state"] == "error":
+        return status
+    if branch is None:
+        return {"state": "error", "detail": "The workspace is on a Git commit instead of a branch. Switch to a branch to sync."}
+    tracking = git("for-each-ref", "--format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)",
+                   branch).split("\t")
+    if len(tracking) != 3 or not tracking[0].startswith("refs/remotes/") or not tracking[1] or not tracking[2].startswith("refs/heads/"):
+        return {"state": "error", "detail": "This branch has no remote branch set up for syncing. Set an upstream branch in the workspace."}
+    upstream, remote, remote_branch = tracking
+    if status and not sync:
+        return status
+    head = git("rev-parse", "HEAD")
+    if status:
+        try:
+            if git_current_branch() != branch:
+                return {"state": "busy", "detail": "The workspace branch changed. Check the current branch and try again."}
+            git("add", "--all", timeout=10)
+            if git("symbolic-ref", "--quiet", "HEAD") != branch or git("rev-parse", "HEAD") != head:
+                return {"state": "busy", "detail": "The workspace branch changed while staging. Check the staged files and try again."}
+            git("commit", "-m", "Sync workspace changes", timeout=15)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return {"state": "error", "detail": "Git could not commit the workspace changes. Check git status, your Git identity, and any commit hooks."}
+        head = git("rev-parse", "HEAD")
+    try:
+        git("fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+            "--", remote, f"+{remote_branch}:{upstream}", timeout=20)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return {"state": "error", "detail": "Could not fetch the remote branch. Check Git credentials, network access, and the branch in the workspace."}
+    status = git_worktree_status()
+    if status:
+        return status
+    tip = git("rev-parse", upstream)
+    ahead, behind = map(int, git("rev-list", "--left-right", "--count", f"{head}...{tip}").split())
+    if git("symbolic-ref", "--quiet", "HEAD") != branch or git("rev-parse", "HEAD") != head:
+        return {"state": "busy", "detail": "The workspace branch changed during the check. Try again."}
+    if not sync:
+        if ahead and behind:
+            return {"state": "dirty", "detail": "Both branches have new commits. Sync Git will rebase your local commits onto the remote branch, then push."}
+        if behind:
+            return {"state": "dirty", "detail": "The remote branch has new commits. Sync Git pulls them into this workspace."}
+        if ahead:
+            return {"state": "dirty", "detail": "You have local commits to push. Sync Git sends them to the remote branch."}
+        return {"state": "clean", "detail": "Your branch is up to date. Sync Git checks for new commits to pull or push.", "synced": False}
+    if ahead and behind:
+        try:
+            git("merge-base", head, tip)
+            git("-c", "rebase.updateRefs=false", "rebase", "--no-autostash", "--no-autosquash",
+                "--rebase-merges", tip, timeout=25)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            status = git_worktree_status()
+            return status or {"state": "error", "detail": "Git could not rebase your local commits onto the remote branch. Check the branch in the workspace before syncing again."}
+        head = git("rev-parse", "HEAD")
+    elif behind:
+        try:
+            git("-c", "submodule.recurse=false", "merge", "--ff-only", "--no-autostash", tip, timeout=25)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return {"state": "error", "detail": "Git could not pull the remote commits. Check the branch and files in the workspace."}
+    status = git_worktree_status()
+    if status:
+        return status
+    if ahead and head != tip:
+        if git("symbolic-ref", "--quiet", "HEAD") != branch or git("rev-parse", "HEAD") != head:
+            return {"state": "busy", "detail": "The workspace branch changed before the push. Try again."}
+        try:
+            git("-c", "push.followTags=false", "push", "--recurse-submodules=no",
+                "--", remote, f"{head}:{remote_branch}", timeout=25)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return {"state": "error", "detail": "Git could not push your commits. Check remote access and branch permissions, then try again."}
+        status = git_worktree_status()
+        if status:
+            return status
+    return {"state": "clean", "detail": "Git is up to date.", "synced": True}
 
 
 def handle(command):
@@ -752,8 +807,9 @@ def handle(command):
         if operation == "vscode_theme":
             set_vscode_theme(command["theme"])
             value = True
-        elif operation in {"git_status", "git_sync"}:
-            value = workspace_git(sync=operation == "git_sync")
+        elif operation in {"git_status", "git_sync", "git_switch"}:
+            value = workspace_git(sync=operation == "git_sync", target=command["target"] if operation == "git_switch" else None,
+                                  expected_branch=command.get("expected_branch"))
         else:
             value = handle_agent_action(operation, command)
         EVENTS.put({"request": tag, "value": value})

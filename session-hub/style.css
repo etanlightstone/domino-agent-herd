@@ -87,6 +87,19 @@ button:disabled { opacity: .5; cursor: default; }
 /* Separates agent session tabs from workspace tools (IDE, Git). Hidden until a session tab exists. */
 .tool-divider { flex: none; width: 1px; height: 20px; margin: 0 5px; background: var(--border); }
 #agent-running:empty + .tool-divider { display: none; }
+select.git-branch {
+  width: max-content;
+  field-sizing: content;
+  min-width: 0;
+  max-width: clamp(5rem, 25vw, 12rem);
+  height: 31px;
+  padding: 3px 5px;
+  font-size: .87rem;
+  text-overflow: ellipsis;
+}
+.git-branch:enabled { cursor: pointer; }
+.git-branch:enabled:hover { border-color: var(--accent); }
+.git-branch:disabled { color: var(--muted); }
 .git-sync { flex-shrink: 0; --git-tone: var(--border); border-color: color-mix(in srgb, var(--git-tone) 38%, var(--border)); }
 .git-sync:not([aria-disabled=true]):hover { border-color: color-mix(in srgb, var(--git-tone) 70%, var(--border)); }
 .git-sync[data-state=clean] { --git-tone: var(--success); }
@@ -147,8 +160,9 @@ button:disabled { opacity: .5; cursor: default; }
 .tile-label { min-width: 0; }
 .tile-label span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tile-title { font-weight: 650; color: var(--ink); }
-.tile-actions { display: flex; flex-shrink: 0; gap: 4px; }
-.tile-actions button, .tile-actions .tile-ide { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; font-size: 1rem; }
+.tile-actions { display: flex; align-items: center; min-width: 0; gap: 4px; }
+.tile-actions .git-branch { height: 28px; max-width: clamp(3rem, 12vw, 6.5rem); font-size: .78rem; }
+.tile-actions button, .tile-actions .tile-ide { display: grid; flex: none; place-items: center; width: 28px; height: 28px; padding: 0; font-size: 1rem; }
 .tile-actions .tile-ide { font: 650 .75rem monospace; }
 .tile-actions .git-sync:not([aria-disabled=true]) { color: var(--git-tone); }
 .maximize-icon { width: 12px; height: 12px; display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }

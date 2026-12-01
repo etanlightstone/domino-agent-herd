@@ -1043,11 +1043,12 @@ function workspaceGitView(workspace) {
 }
 
 function renderGitControl(control, feedback, {status, result, resultAt}) {
-  const {state, detail} = status;
+  const {state, detail, branch} = status;
+  const label = branch ? `Sync Git · ${gitBranchName(branch)}` : 'Sync Git';
   control.dataset.state = state;
-  control.setAttribute('aria-disabled', String(state === 'disabled' || state === 'busy'));
-  control.title = `Sync Git · ${detail}`;
-  control.setAttribute('aria-label', `Sync Git. ${detail}`);
+  control.setAttribute('aria-disabled', String(state === 'disabled' || state === 'busy' || branch === null));
+  control.title = `${label} · ${detail}`;
+  control.setAttribute('aria-label', `${label}. ${detail}`);
   const message = result ? (result.synced ? 'Git is up to date.' : result.detail) : '';
   const error = result?.state === 'error';
   // Show a sync result briefly. A failure stays longer so there's time to read it.
@@ -1075,25 +1076,64 @@ function showGitToast(control, toast, message, error, remaining) {
   toast.hideTimer = setTimeout(toast.dismiss, remaining);
 }
 
+function gitBranchName(ref) {
+  return ref.replace(/^refs\/(heads|remotes)\//, '');
+}
+
+function renderGitBranch(select, status) {
+  select.hidden = !status?.branches;
+  if (select.hidden) return;
+  const {branch, branches, state, detail} = status;
+  const optionsKey = JSON.stringify([branch, branches]);
+  if (select.dataset.options !== optionsKey) {
+    const refs = branch && !branches.includes(branch) ? [branch, ...branches] : branches;
+    const options = [];
+    if (!branch) {
+      const detached = new Option('Detached HEAD', '');
+      detached.disabled = true;
+      options.push(detached);
+    }
+    const remotes = element('optgroup');
+    remotes.label = 'Remote branches';
+    for (const ref of refs) {
+      const option = new Option(gitBranchName(ref), ref);
+      if (ref.startsWith('refs/remotes/')) remotes.append(option);
+      else options.push(option);
+    }
+    if (remotes.childElementCount) options.push(remotes);
+    select.replaceChildren(...options);
+    select.dataset.options = optionsKey;
+  }
+  if (select.value !== (branch || '')) select.value = branch || '';
+  const hasAlternatives = branches.some(ref => ref !== branch);
+  select.disabled = state === 'busy' || !hasAlternatives;
+  const name = branch ? gitBranchName(branch) : 'Detached HEAD';
+  select.title = state === 'busy' ? `${name} · ${detail}` :
+    hasAlternatives ? `Switch Git branch · ${name}` : `${name} · No other branches in this workspace`;
+}
+
 function renderTileGit(slot, view) {
   slot.sync.hidden = !view || view.status.state === 'disabled';
+  renderGitBranch(slot.branch, view?.status);
   if (view) renderGitControl(slot.sync, slot.gitFeedback, view);
   else slot.gitFeedback.hidden = true;
 }
 
 function renderGit(view) {
   if (view === gitView) {
+    renderGitBranch(byId('git-branch'), view.status);
     renderGitControl(byId('git-sync'), byId('git-feedback'), view);
     byId('git-icon').textContent = gitIcons[view.status.state];
   }
   for (const slot of splitTiles) if (slot.gitView === view) renderTileGit(slot, view);
 }
 
-async function requestGit(view, sync) {
+async function requestGit(view, change) {
   const {workspace} = view;
   try {
     return await api(`projects/${workspace.projectId}/workspaces/${workspace.id}/git`,
-      sync ? {run: workspace.run} : undefined, AbortSignal.timeout(sync ? 125000 : 85000));
+      change && {run: workspace.run, ...change},
+      AbortSignal.timeout(change && !change.target ? 125000 : 85000));
   } catch (error) {
     let detail = error.message;
     if (error.name === 'TimeoutError') detail = 'The workspace took too long to respond.';
@@ -1104,12 +1144,13 @@ async function requestGit(view, sync) {
 }
 
 async function checkGit(view) {
-  if (view.check || view.syncing) return;
-  view.check = requestGit(view, false);
+  if (view.check || view.changing) return;
+  view.check = requestGit(view);
   const status = await view.check;
   view.check = undefined;
-  if (!view.syncing) {
-    view.status = status;
+  if (!view.changing) {
+    if (status.branch !== undefined && view.status.branch !== status.branch) view.result = undefined;
+    view.status = gitStatus(view, status);
     renderGit(view);
   }
 }
@@ -1119,22 +1160,38 @@ function refreshGit() {
   return Promise.all([...new Set(views.filter(Boolean))].map(checkGit));
 }
 
-async function syncGit(view) {
-  if (!view || view.syncing || ['disabled', 'busy'].includes(view.status.state)) return;
-  view.syncing = true;
-  view.result = undefined;
-  view.status = {state: 'busy', detail: 'Syncing this workspace’s Git branch…'};
-  renderGit(view);
-  await view.check;
-  const status = await requestGit(view, true);
-  view.syncing = false;
-  view.status = view.result = status;
-  view.resultAt = Date.now();
-  renderGit(view);
-  if (status.state === 'busy') setTimeout(refreshGit, 1500);
+function gitStatus(view, status) {
+  if (status.state === 'busy' && status.branches === undefined) return {...view.status, ...status};
+  return status;
 }
 
-byId('git-sync').addEventListener('click', () => syncGit(gitView));
+async function changeGit(view, target) {
+  if (!view || view.changing || ['disabled', 'busy'].includes(view.status.state)) return;
+  const {branch} = view.status;
+  if (target ? target === branch : branch === null) return;
+  view.changing = true;
+  view.result = undefined;
+  view.status = {...view.status, state: 'busy',
+    detail: target ? `Switching to ${gitBranchName(target)}…` : 'Syncing this workspace’s Git branch…'};
+  renderGit(view);
+  await view.check;
+  const status = await requestGit(view, {target, expectedBranch: branch === null ? '' : branch});
+  view.changing = false;
+  view.status = gitStatus(view, status);
+  if (target && status.state !== 'disabled') {
+    view.status = {...view.status, state: 'busy', detail: 'Checking this workspace’s Git status…'};
+  }
+  view.result = status.switched ? undefined : status;
+  view.resultAt = Date.now();
+  renderGit(view);
+  if (target && status.state !== 'disabled') await checkGit(view);
+  else if (status.state === 'busy') setTimeout(refreshGit, 1500);
+}
+
+byId('git-sync').addEventListener('click', () => changeGit(gitView));
+byId('git-branch').addEventListener('change', event => {
+  if (event.target.value) changeGit(gitView, event.target.value);
+});
 setInterval(() => { if (!document.hidden) refreshGit(); }, 30000);
 
 function agentKind(item) {
@@ -1731,7 +1788,13 @@ function makeTile(side) {
   label.append(title, subtitle);
   const actions = element('div', '', 'tile-actions');
   slot.actions = actions;
-  slot.sync = iconButton('Sync Git', () => syncGit(slot.gitView), element('span', '↻'), 'git-sync');
+  slot.branch = element('select', '', 'git-branch');
+  slot.branch.hidden = true;
+  slot.branch.setAttribute('aria-label', `${side} workspace Git branch`);
+  slot.branch.addEventListener('change', () => {
+    if (slot.branch.value) changeGit(slot.gitView, slot.branch.value);
+  });
+  slot.sync = iconButton('Sync Git', () => changeGit(slot.gitView), element('span', '↻'), 'git-sync');
   slot.sync.hidden = true;
   slot.gitFeedback = element('p', '', 'git-toast');
   slot.gitFeedback.setAttribute('role', 'status');
@@ -1744,7 +1807,7 @@ function makeTile(side) {
     showAgents(session.workspace, session);
   }, maximize);
   slot.change.setAttribute('aria-haspopup', 'dialog');
-  actions.append(slot.sync, slot.change, slot.full);
+  actions.append(slot.branch, slot.sync, slot.change, slot.full);
   const header = element('div', '', 'terminal-bar tile-heading');
   header.append(label, actions);
   slot.empty = element('div', '', 'tile-empty');

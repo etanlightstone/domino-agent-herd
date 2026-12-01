@@ -1033,16 +1033,27 @@ def workspace_ide_theme(pid, wid):
 @app.route("/api/projects/<pid>/workspaces/<wid>/git", methods=["GET", "POST"])
 def workspace_git(pid, wid):
     run = running_workspace(pid, wid)
-    sync = request.method == "POST"
-    if sync and body().get("run") != run:
-        abort(409, "The workspace restarted. Refresh the page before syncing.")
+    change = request.method == "POST"
+    data = body() if change else {}
+    if change and data.get("run") != run:
+        abort(409, "The workspace restarted. Refresh the page before using Git.")
+    target = data.get("target")
+    expected = data.get("expectedBranch")
+    if "target" in data and (not isinstance(target, str) or not target.startswith(("refs/heads/", "refs/remotes/"))):
+        abort(400, "Select a Git branch from this workspace.")
+    if expected is not None and (not isinstance(expected, str) or (expected and not expected.startswith("refs/heads/"))):
+        abort(400, "Refresh the workspace to check its current Git branch.")
     project = domino(f"/api/projects/v1/projects/{pid}")["project"]
     if not project.get("mainRepository"):
         return jsonify(state="disabled", detail="Git sync is unavailable for Domino File System projects.")
     if not broker.status(run)["connected"]:
         return jsonify(state="disabled", detail="Git sync needs a connected workspace.")
-    operation = "git_sync" if sync else "git_status"
-    return jsonify(broker.call(run, operation, timeout=110 if sync else 65, require_ready=False))
+    if target is not None:
+        return jsonify(broker.call(run, "git_switch", target=target, expected_branch=expected,
+                                   timeout=65, require_ready=False))
+    operation = "git_sync" if change else "git_status"
+    return jsonify(broker.call(run, operation, expected_branch=expected,
+                               timeout=110 if change else 65, require_ready=False))
 
 
 @app.get("/api/projects/<pid>/workspaces/<wid>/agents")
