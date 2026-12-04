@@ -724,6 +724,17 @@ def workspace_git(sync, target=None, expected_branch=None):
         GIT_SYNC.release()
 
 
+def git_sync_message():
+    """Short commit subject: author plus the staged files, e.g. "etan: update hub.js, style.css (+2 more)"."""
+    try:
+        files = [Path(f).name for f in git("diff", "--cached", "--name-only", "-z", "--no-renames").split("\0") if f]
+        user = os.environ.get("DOMINO_STARTING_USERNAME") or git("config", "user.name")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return "Sync workspace changes"
+    names = ", ".join(files[:2]) + (f" (+{len(files) - 2} more)" if len(files) > 2 else "")
+    return f"{user}: update {names}"[:72] if files else "Sync workspace changes"
+
+
 def git_sync_status(sync, branch):
     status = git_worktree_status()
     if status and status["state"] == "error":
@@ -745,7 +756,7 @@ def git_sync_status(sync, branch):
             git("add", "--all", timeout=10)
             if git("symbolic-ref", "--quiet", "HEAD") != branch or git("rev-parse", "HEAD") != head:
                 return {"state": "busy", "detail": "The workspace branch changed while staging. Check the staged files and try again."}
-            git("commit", "-m", "Sync workspace changes", timeout=15)
+            git("commit", "-m", git_sync_message(), timeout=15)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             return {"state": "error", "detail": "Git could not commit the workspace changes. Check git status, your Git identity, and any commit hooks."}
         head = git("rev-parse", "HEAD")
