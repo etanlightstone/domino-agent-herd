@@ -1195,6 +1195,7 @@ byId('git-branch').addEventListener('change', event => {
 setInterval(() => { if (!document.hidden) refreshGit(); }, 30000);
 
 function agentKind(item) {
+  if (item.kind === 'terminal' || item.label?.startsWith('Terminal')) return 'Terminal';
   return item.kind === 'claude' || item.label?.startsWith('Claude Code') ? 'Claude Code' : 'Codex';
 }
 
@@ -1264,10 +1265,16 @@ function newAgentButton(kind, name) {
     if (control.getAttribute('aria-disabled') !== 'true') launchAgent({kind});
   }, 'primary');
   control.id = `new-${kind}`;
+  const wrapper = element('span', '', 'agent-launch');
+  // A plain terminal needs no sign-in, so it never gets the sign-in tooltip.
+  if (kind === 'terminal') {
+    control.classList.remove('primary');
+    wrapper.append(control);
+    return wrapper;
+  }
   const tooltip = element('span', `Open Setup to sign in to ${name}.`, 'agent-sign-in-tooltip');
   tooltip.id = `${control.id}-tooltip`;
   tooltip.setAttribute('role', 'tooltip');
-  const wrapper = element('span', '', 'agent-launch');
   wrapper.append(control, tooltip);
   return wrapper;
 }
@@ -1316,10 +1323,12 @@ async function loadAgents(workspace) {
     }
     byId('agent-restart').hidden = true;
     if (byId('agent-controls').dataset.workspace !== workspaceKey(workspace) ||
-        !byId('agent-controls').querySelector('#new-codex')) {
+        !byId('agent-controls').querySelector('#new-codex') ||
+        !byId('agent-controls').querySelector('#new-terminal')) {
       byId('agent-controls').dataset.workspace = workspaceKey(workspace);
       byId('agent-controls').replaceChildren(newAgentButton('codex', 'Codex'),
-        newAgentButton('claude', 'Claude Code'), button('History', openHistory));
+        newAgentButton('claude', 'Claude Code'), newAgentButton('terminal', 'Terminal'),
+        button('History', openHistory));
       updateAgentSignIn();
     }
     if (!normalSlot.request && !byId('agent-summary').classList.contains('error')) agentNotice(list.detail || '');
@@ -1418,7 +1427,8 @@ function retryableTerminalError(error) {
 async function connectAgent(slot, workspace, payload, label, recovering = false) {
   const status = recovering ? 'Reconnecting…' :
     payload.pane ? 'Attaching…' : payload.relaunch ? 'Resuming with your new sign-in…'
-      : payload.conversation ? 'Resuming conversation…' : 'Starting agent…';
+      : payload.conversation ? 'Resuming conversation…'
+        : payload.kind === 'terminal' ? 'Opening terminal…' : 'Starting agent…';
   const request = {slot, workspace, pane: payload.pane, label, status};
   slot.request = request;
   slotNotice(slot, status);

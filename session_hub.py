@@ -1086,11 +1086,12 @@ def launch_agent(pid, wid):
                        pane=session["pane"])
     kind = data.get("kind")
     conversation = data.get("conversation")
-    if kind not in ("codex", "claude") or (conversation is not None and
-        (not isinstance(conversation, str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", conversation))):
-        abort(400, "Choose Codex or Claude Code.")
+    if kind not in ("codex", "claude", "terminal") or (conversation is not None and
+        (kind == "terminal" or not isinstance(conversation, str) or
+         not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", conversation))):
+        abort(400, "Choose Codex, Claude Code, or Terminal.")
     run = running_workspace(pid, wid)
-    credential = launch_credential(kind)
+    credential = launch_credential(kind) if kind != "terminal" else None
     # Connectors from earlier App versions ignore the credential.
     extra = {"credential": credential} if credential is not None else {}
     session = broker.call(run, "launch", kind=kind, conversation=conversation, **extra)
