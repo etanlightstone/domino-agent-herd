@@ -336,9 +336,14 @@ def running_agents():
     for pane in panes:
         title = labels.get(pane["tab_id"], "")
         name, _, hint = title.partition(" · ")
-        if name not in {"Codex", "Claude Code"}:
+        if name not in {"Codex", "Claude Code", "Terminal"}:
             continue
         pane_id = pane["pane_id"]
+        if name == "Terminal":
+            # A plain shell tab. It has no agent process, so it stays listed while its pane exists.
+            running.append({"pane": pane_id, "label": title, "kind": "terminal", "session": None,
+                            "prefix": None, "status": None, "signIn": False})
+            continue
         kind = "codex" if name == "Codex" else "claude"
         agent = agents.get(pane_id) or {}
         launching = PENDING_PANES.get(pane_id, 0) > time.monotonic()
@@ -390,9 +395,22 @@ def inventory(include_history=True):
     return {"running": live, "saved": saved[:100]}
 
 
+def launch_terminal():
+    """Open a plain shell in a new Herdr tab, managed like an agent session tab."""
+    snapshot = ensure_server()["snapshot"]
+    if not snapshot.get("workspaces"):
+        herdr("workspace", "create", "--cwd", str(ROOT), "--label", "Domino Agent Herd")
+    label = f"Terminal · {time.strftime('%H:%M:%S')}"
+    pane = herdr("tab", "create", "--cwd", str(ROOT), "--label", label)["root_pane"]["pane_id"]
+    RUNNING_LABELS[pane] = label
+    return {"pane": pane, "label": label}
+
+
 def launch(kind, conversation, credential=None):
+    if kind == "terminal":
+        return launch_terminal()
     if kind not in AGENT_FLAGS:
-        raise RuntimeError("Choose Codex or Claude Code.")
+        raise RuntimeError("Choose Codex, Claude Code, or Terminal.")
     if credential is not None:
         try:
             apply_credential(kind, credential)
@@ -506,9 +524,10 @@ def attach(pane, channel):
     current = next((row for row in herdr("pane", "list")["panes"] if row["pane_id"] == pane), None)
     tabs = herdr("tab", "list")["tabs"]
     label = next((tab["label"] for tab in tabs if current and tab["tab_id"] == current["tab_id"]), "")
-    if not label.startswith(("Codex · ", "Claude Code · ")):
+    if not label.startswith(("Codex · ", "Claude Code · ", "Terminal · ")):
         raise RuntimeError("That agent pane has closed.")
-    watch = SignInWatch(pane, "codex" if label.startswith("Codex · ") else "claude")
+    watch = None if label.startswith("Terminal · ") else SignInWatch(
+        pane, "codex" if label.startswith("Codex · ") else "claude")
     child = subprocess.Popen([*HERDR, "terminal", "session", "control", pane,
                               "--takeover", "--cols", "100", "--rows", "30"],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
